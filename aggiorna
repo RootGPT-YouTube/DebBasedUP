@@ -1070,6 +1070,77 @@ ask_yes_no() {
     [[ $ans =~ ^([yY]|[yY][eE][sS]|[sS]|[sS][iI])$ ]]
 }
 
+#== Riavvio: prima si aspetta chi non vuole essere interrotto ===============
+# Un kernel nuovo fa partire in background la compilazione dei driver esterni
+# (akmods, per esempio NVIDIA), che continua anche a transazione finita e tiene
+# un blocco "shutdown" di systemd. Chiedere il riavvio in quel momento finiva
+# cosi': "Operation inhibited by akmods", piu' un fuorviante "User ... is logged
+# in" (systemd guarda le sessioni solo se un blocco c'e' gia').
+#
+# Il blocco non si scavalca con `-i`: si riavvierebbe senza i driver. E non si
+# puo' contare sul rifiuto di systemctl: prima di systemd 257 root non veniva
+# fermato affatto e il lavoro restava a meta', in silenzio. Quindi si guarda
+# qui, si aspetta, e il riavvio parte da solo appena il blocco cade.
+
+# Una riga "chi: perche'" per ogni blocco vero ("block") sullo spegnimento. I
+# "delay" non contano: systemd li gestisce da se' in pochi secondi.
+reboot_blockers() {
+    local s='([^"\\]|\\.)*'
+    command -v busctl >/dev/null 2>&1 || return 0
+    timeout 10 env LC_ALL=C busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager ListInhibitors </dev/null 2>/dev/null |
+        grep -oE "\"$s\" \"$s\" \"$s\" \"$s\" [0-9]+ [0-9]+" |
+        sed -nE "s/^\"([^\"]*:)?shutdown(:[^\"]*)?\" \"($s)\" \"($s)\" \"block\" .*/\3: \5/p"
+    return 0
+}
+
+# 0 = via libera ; 1 = l'utente ha rinunciato (q)
+wait_reboot_blockers() {
+    local blk line key rc i=0 start=$SECONDS shown=0
+    while blk=$(reboot_blockers); [ -n "$blk" ]; do
+        if (( ! shown )); then
+            shown=1
+            trace "riavvio in attesa di: ${blk//$'\n'/ | }"
+            printf '\n   %s⟳  The reboot has to wait: something is still working.%s\n' "$GOLD$BOLD" "$RESET"
+            while IFS= read -r line; do
+                printf '      %s•%s %s\n' "$GOLD" "$RESET" "$line"
+            done <<<"$blk"
+            if [[ $blk == *[Aa]kmods* ]]; then
+                printf '      %sakmods is building drivers for the new kernel: it can take several\n' "$DIM"
+                printf '      minutes, and rebooting now could leave you without them.%s\n' "$RESET"
+            fi
+            printf '      %sThe system will reboot by itself as soon as it is done.%s\n' "$DIM" "$RESET"
+        fi
+        printf '\r   %s%s%s  Waiting…   %s%s   (press q to give up the reboot)%s\e[K' \
+            "$CYAN" "${SPIN[i%6]}" "$RESET" "$DIM" "$(fmt_time $(( SECONDS - start )))" "$RESET"
+        i=$(( i + 1 )); key=''
+        { IFS= read -rsn1 -t 1 key < /dev/tty; } 2>/dev/null; rc=$?
+        if [[ $key == [qQ] ]]; then
+            printf '\r\e[K'; trace "attesa del riavvio: rinuncia"
+            return 1
+        fi
+        (( rc == 1 )) && sleep 1          # nessun terminale da cui leggere
+    done
+    (( shown )) && { printf '\r   %s●%s  Done, nothing is blocking the reboot any more.\e[K\n' "$GREEN" "$RESET"
+                     trace "attesa del riavvio: finita"; }
+    return 0
+}
+
+# $@ = comando di riavvio. Torna 1 se non si e' riavviato (rinuncia o errore).
+do_reboot() {
+    while :; do
+        wait_reboot_blockers || return 1
+        printf '\n   %sRebooting…%s\n' "$DIM" "$RESET"
+        trace "riavvio: $*"
+        "$@" && return 0
+        # Un blocco nato proprio fra il controllo e il comando: si riaspetta.
+        [ -n "$(reboot_blockers)" ] || break
+    done
+    trace "riavvio: non riuscito"
+    printf '\n   %s✗  The reboot could not be started.%s\n' "$RED" "$RESET"
+    return 1
+}
+
 #== Disclaimer ===============================================================
 # Mostrato a ogni avvio, prima di toccare qualsiasi cosa e prima ancora di
 # chiedere la password: aggiornare un sistema è un'operazione che può andare
@@ -1350,10 +1421,9 @@ if (( ${#REBOOT_REASONS[@]} > 0 )); then
     done
     echo
     if ask_yes_no "Reboot now?"; then
-        printf '\n   %sRebooting…%s\n' "$DIM" "$RESET"
-        trace "riavvio richiesto dall'utente"
-        sudo systemctl reboot || sudo reboot
-        exit 0
+        # Senza systemd (Devuan, antiX) c'e' solo `reboot`.
+        if [ -d /run/systemd/system ]; then reboot_cmd=(sudo systemctl reboot); else reboot_cmd=(sudo reboot); fi
+        do_reboot "${reboot_cmd[@]}" && exit 0
     fi
     printf '      %sRemember to reboot to finish applying the update.%s\n\n' "$DIM" "$RESET"
 fi

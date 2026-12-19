@@ -44,7 +44,7 @@ class PromptTests(unittest.TestCase):
         # Fail closed if any test accidentally reaches a real system command.
         for name in (
             "sudo", "apt-get", "apt", "dpkg", "dpkg-query", "flatpak", "curl",
-            "systemctl", "cromup",
+            "systemctl", "busctl", "cromup",
         ):
             self.command(
                 name,
@@ -746,6 +746,71 @@ QUIET_TICKS=5
         self.assertLess(output.index("Restarting in \x1b[1m 2"), output.index("Restarting in \x1b[1m 1"))
         self.assertIn("Restarting now", output)
         self.assertEqual(SOURCE.count("\nRELAUNCH_WAIT=10\n"), 1)
+
+    def inhibitors(self, busy_calls, mode="block", what="idle:sleep:shutdown"):
+        """Finto busctl: per `busy_calls` chiamate c'e' anche il blocco di akmods,
+        nel formato vero di `busctl call ... ListInhibitors` (systemd 262)."""
+        self.command("busctl", f"""
+            echo x >> "$TEST_ROOT/busctl-calls"
+            others='"sleep" "UPower" "Pause device polling" "delay" 0 32220 "handle-power-key:handle-lid-switch" "PowerDevil" "KDE handles power events" "block" 1000 4919'
+            if (( $(wc -l < "$TEST_ROOT/busctl-calls") <= {busy_calls} )); then
+                echo "a(ssssuu) 3 $others \\"{what}\\" \\"akmods\\" \\"Akmods Transaction running\\" \\"{mode}\\" 0 101687"
+            else
+                echo "a(ssssuu) 2 $others"
+            fi
+        """)
+
+    def test_reboot_waits_for_akmods_then_goes(self):
+        """Riavviare mentre akmods compila veniva rifiutato da systemd (e prima
+        della 257 interrompeva la compilazione): si aspetta, poi si riavvia."""
+        self.inhibitors(2)
+        output = self.terminal("do_reboot eval 'echo REBOOT-CMD $(wc -l < $TEST_ROOT/busctl-calls)'", [])
+        self.assertIn("akmods: Akmods Transaction running", output)
+        self.assertNotIn("PowerDevil", output)
+        self.assertIn("REBOOT-CMD 3", output)
+        self.assertLess(output.index("Waiting"), output.index("REBOOT-CMD"))
+
+    def test_reboot_is_immediate_when_nothing_blocks(self):
+        for mode, what in (("delay", "shutdown"), ("block", "sleep")):
+            with self.subTest(mode=mode, what=what):
+                self.inhibitors(99, mode, what)
+                output = self.bash("do_reboot echo REBOOT-CMD")
+                self.assertIn("REBOOT-CMD", output)
+                self.assertNotIn("Waiting", output)
+
+    def test_reboot_wait_can_be_given_up(self):
+        self.inhibitors(9999)
+        output = self.terminal("""
+            RESET+=$'\\e[?25h'      # il segnale che il banco aspetta per rispondere
+            do_reboot echo REBOOT-CMD && exit 9
+            echo GIVEN-UP
+        """, [("press q", "q")])
+        self.assertIn("GIVEN-UP", output)
+        self.assertNotIn("REBOOT-CMD", output)
+
+    def test_reboot_refused_waits_again_or_reports(self):
+        """Blocco nato fra il controllo e il comando: si riaspetta. Comando
+        fallito senza blocchi: lo si dice, e lo script non esce come se nulla fosse."""
+        self.command("busctl", """
+            [ -f "$TEST_ROOT/busy" ] || exit 0
+            rm "$TEST_ROOT/busy.2" 2>/dev/null || rm "$TEST_ROOT/busy"
+            echo 'a(ssssuu) 1 "shutdown" "akmods" "Akmods Transaction running" "block" 0 1'
+        """)
+        output = self.bash("""
+            try() { n=$((n+1)); echo "TRY $n"; (( n > 1 )) || { touch $TEST_ROOT/busy $TEST_ROOT/busy.2; return 1; }; }
+            do_reboot try; echo "RC $?"
+            do_reboot false; echo "RC $?"
+        """)
+        self.assertIn("TRY 2", output)
+        self.assertIn("RC 0", output)
+        self.assertIn("could not be started", output)
+        self.assertIn("RC 1", output)
+
+    def test_reboot_never_overrides_inhibitors(self):
+        code = "\n".join(l for l in SOURCE.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"reboot (-i|--force|-f)\b|check-inhibitors")
+        main = code.split("detect_reboot_needed || true", 1)[1]
+        self.assertNotRegex(main, r"(?m)^\s*sudo .*reboot")
 
     def test_main_flow_runs_self_update_before_planning(self):
         """Il passo 0 viene dopo password e keep-alive, prima del piano; in
