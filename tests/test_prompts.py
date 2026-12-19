@@ -673,8 +673,15 @@ QUIET_TICKS=5
         self.command("sudo", r"""
             [[ $1 == -n ]] && shift
             echo "$*" >> "$TEST_ROOT/sudo-calls"
+            case $1 in
+                chown|restorecon) exit 0 ;;                     # servirebbe root
+                install) shift 5; exec install "$@" ;;          # via "-o root -g root"
+            esac
             "$@"
         """)
+        # Proprietario finto: i file del banco sono dell'utente che lo lancia.
+        self.command("stat", 'echo "${FAKE_OWNER:-0}"')
+        self.command("restorecon", "exit 97")
         return """
             SELF_PATH=$TEST_ROOT/installed
             SELF_RUNNING=$TEST_ROOT/installed
@@ -691,6 +698,27 @@ QUIET_TICKS=5
         self.assertEqual((self.root / "installed").read_text(), "#!/bin/bash\necho nuovo\n")
         self.assertTrue(os.access(self.root / "installed", os.X_OK))
         self.assertEqual(oct((self.root / "installed").stat().st_mode & 0o777), "0o755")
+
+    def test_self_update_installs_as_root(self):
+        """`sudo mv` lasciava lo script all'utente, riscrivibile senza password
+        da qualunque suo programma (visto il 19 dic 2026)."""
+        self.bash(self.self_update_setup("#!/bin/bash\necho nuovo\n"))
+        calls = (self.root / "sudo-calls").read_text()
+        self.assertRegex(calls, r"^install -o root -g root -m 755 \S+ \S+/installed\n$")
+        self.assertEqual(list(self.root.glob("tmp.*")), [])
+
+    def test_self_update_repairs_a_copy_owned_by_the_user(self):
+        """Anche subito dopo il rilancio: la copia con la correzione l'ha messa
+        li' la versione vecchia."""
+        for relaunched in ("", "AGGIORNA_RELAUNCHED=$$\n"):
+            with self.subTest(relaunched=relaunched):
+                body = self.self_update_setup("#!/bin/bash\necho vecchio\n")
+                (self.root / "sudo-calls").unlink(missing_ok=True)
+                self.assertIn("RC=0", self.bash("export FAKE_OWNER=1000\n" + relaunched + body))
+                calls = (self.root / "sudo-calls").read_text()
+                self.assertIn(f"chown root:root {self.root}/installed", calls)
+                self.assertIn(f"chmod 755 {self.root}/installed", calls)
+                self.assertIn("restorecon", calls)
 
     def test_self_update_same_version_goes_on(self):
         body = self.self_update_setup("#!/bin/bash\necho vecchio\n")

@@ -1207,12 +1207,30 @@ SELF_RUNNING=$0
 SELF_URL=https://raw.githubusercontent.com/RootGPT-YouTube/DebBasedUP/main/aggiorna
 SELF_RELAUNCH=10        # codice di ritorno di self_update: rilanciare SELF_PATH
 
+# Lo script installato deve essere di root. Fino al 19 dic 2026 veniva messo al
+# suo posto con `sudo mv` di un file temporaneo dell'utente, e ne teneva il
+# proprietario (e l'etichetta SELinux di /tmp): qualunque programma dell'utente
+# poteva riscriverlo senza password, e al giro dopo quel codice avrebbe usato il
+# suo sudo. Ora si usa `install`, ma la copia che porta questa correzione l'ha
+# ancora installata la versione vecchia: per questo si controlla a ogni passo 0.
+self_fix_owner() {
+    [[ $(stat -Lc %u -- "$SELF_PATH" 2>/dev/null) =~ ^[1-9][0-9]*$ ]] || return 0
+    if sudo -n chown root:root "$SELF_PATH" 2>/dev/null && sudo -n chmod 755 "$SELF_PATH" 2>/dev/null; then
+        command -v restorecon >/dev/null 2>&1 && sudo -n restorecon "$SELF_PATH" >/dev/null 2>&1
+        trace "proprietario di $SELF_PATH: riportato a root"
+    else
+        trace "proprietario di $SELF_PATH: NON riportato a root"
+    fi
+    return 0
+}
+
 self_update() {
     local label='Step 0: updating aggiorna itself' tmp pid i=0 start=$SECONDS
     trace "inizio: $label"
     connector
 
     if [[ ${AGGIORNA_RELAUNCHED:-} == "$$" ]]; then
+        self_fix_owner
         SCRIPT_UPDATE='updated ✓'
         printf '\r   %s●%s  %s   %s(updated, now running the new version)%s\e[K\n' \
             "$GREEN" "$RESET" "$label" "$DIM" "$RESET"
@@ -1226,6 +1244,7 @@ self_update() {
         steps_ok=$(( steps_ok + 1 )); trace "fine:   $label (copia locale)"; return 0
     fi
 
+    self_fix_owner
     tmp=$(mktemp) || { SCRIPT_UPDATE='not checked'; return 0; }
     # Timeout espliciti: senza, un GitHub che non risponde lascerebbe curl
     # appeso a tempo indefinito proprio qui, prima ancora del piano.
@@ -1244,7 +1263,8 @@ self_update() {
         SCRIPT_UPDATE='error ✗'; color=$RED; sym='✗'; note='download not valid, kept this version'
     elif cmp -s "$tmp" "$SELF_PATH"; then
         SCRIPT_UPDATE='already up to date'; color=$GREEN; note='already up to date'
-    elif chmod 755 "$tmp" && sudo -n mv "$tmp" "$SELF_PATH"; then
+    elif sudo -n install -o root -g root -m 755 "$tmp" "$SELF_PATH"; then
+        rm -f "$tmp"
         printf '\r   %s●%s  %s   %s(updated, restarting on the new version…)%s\e[K\n' \
             "$GREEN" "$RESET" "$label" "$DIM" "$RESET"
         trace "fine:   $label (aggiornato, rilancio)"
