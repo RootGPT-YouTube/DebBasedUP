@@ -12,10 +12,11 @@ echo -e "\e[1;35mClonazione del repository in corso...\e[0m"
 sleep 3
 git clone https://github.com/RootGPT-YouTube/DebBasedUP.git "$TMPDIR/DebBasedUP"
 
-sudo chmod a+x "$TMPDIR/DebBasedUP/aggiorna"
 echo -e "\e[1;35mCopia script in /usr/local/bin/...\e[0m"
 sleep 3
-sudo cp "$TMPDIR/DebBasedUP/aggiorna" /usr/local/bin/aggiorna
+# install e non cp: su un file che esiste gia', cp ne conserva i permessi, e una
+# copia rimasta non eseguibile resterebbe tale anche reinstallando.
+sudo install -m 755 "$TMPDIR/DebBasedUP/aggiorna" /usr/local/bin/aggiorna
 
 echo -e "\e[1;35mPulizia del repository clonato...\e[0m"
 sleep 3
